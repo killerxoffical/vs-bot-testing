@@ -3660,41 +3660,80 @@ function pingEndpoint(url) {
 // =============================================================================
 // RESILIENT NON-BLOCKING TELEGRAF BOT RUNNER WITH RECOVERY & WATCHDOG
 // =============================================================================
-async function startBotEngine() {
-    if (isBotLaunching) return;
-    if (isBotRunning) {
+const ALLOWED_BOT_UPDATES = [
+    'message',
+    'edited_message',
+    'channel_post',
+    'edited_channel_post',
+    'chat_member',
+    'my_chat_member',
+    'chat_join_request',
+    'callback_query'
+];
+const WEBHOOK_BASE = (process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || "https://dcbot-w5ky.onrender.com").replace(/\/+$/, "");
+const WEBHOOK_PATH = "/tg-bot-webhook";
+const USE_WEBHOOK = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || !process.env.FORCE_POLLING);
+
+app.post(WEBHOOK_PATH, (req, res) => {
+    res.sendStatus(200);
+    lastUpdateTimestamp = Date.now();
+    try {
+        if (req.body && typeof req.body === "object") {
+            bot.handleUpdate(req.body).catch((err) => {
+                console.error('[VS Protection Webhook Update Error]:', err && err.message ? err.message : err);
+            });
+        }
+    } catch (e) {}
+});
+
+async function ensureBotWebhook() {
+    const targetUrl = `${WEBHOOK_BASE}${WEBHOOK_PATH}`;
+    try {
+        const info = await bot.telegram.getWebhookInfo();
+        if (!info || info.url !== targetUrl) {
+            await bot.telegram.setWebhook(targetUrl, {
+                allowed_updates: ALLOWED_BOT_UPDATES,
+                drop_pending_updates: false
+            });
+            console.log(`[VS Protection] Webhook active -> ${targetUrl}`);
+        }
+        isBotRunning = true;
+    } catch (e) {
+        console.warn("[VS Protection] ensureBotWebhook notice:", e && e.message ? e.message : e);
         try {
-            await bot.telegram.getMe();
-            return;
-        } catch (e) {
-            console.warn("[VS Protection] Bot connection check failed, re-launching...", e.message);
+            await bot.telegram.setWebhook(targetUrl, {
+                allowed_updates: ALLOWED_BOT_UPDATES,
+                drop_pending_updates: false
+            });
+            isBotRunning = true;
+        } catch (_) {
             isBotRunning = false;
         }
     }
+}
 
+async function startBotEngine() {
+    if (isBotLaunching) return;
     isBotLaunching = true;
 
     try {
         console.log(`[VS Protection] Starting Telegram Bot Engine (@${BOT_USERNAME || 'InfinityGuardofc_Bot'})...`);
 
-        // Clear any conflicting webhook or pending locks
-        await bot.telegram.deleteWebhook({ drop_pending_updates: false }).catch(() => {});
+        if (USE_WEBHOOK) {
+            try { bot.stop('SWITCH_TO_WEBHOOK'); } catch (e) {}
+            await ensureBotWebhook();
+            isBotLaunching = false;
+            lastUpdateTimestamp = Date.now();
+            console.log(`[VS Protection] Webhook Mode Active & Guarding (@${BOT_USERNAME || 'InfinityGuardofc_Bot'})`);
+            return;
+        }
 
-        // Stop any existing polling cleanly
+        // Local polling fallback
+        await bot.telegram.deleteWebhook({ drop_pending_updates: false }).catch(() => {});
         try { bot.stop('RESTART'); } catch (e) {}
 
-        // Launch polling (NON-BLOCKING)
         bot.launch({
-            allowed_updates: [
-                'message',
-                'edited_message',
-                'channel_post',
-                'edited_channel_post',
-                'chat_member',
-                'my_chat_member',
-                'chat_join_request',
-                'callback_query'
-            ]
+            allowed_updates: ALLOWED_BOT_UPDATES
         }).then(() => {
             console.warn('[VS Protection] Telegraf polling stopped cleanly.');
             isBotRunning = false;
@@ -3704,7 +3743,6 @@ async function startBotEngine() {
             console.error('[VS Protection] Bot polling error:', err.message);
             isBotRunning = false;
             isBotLaunching = false;
-            // If 409 Conflict (e.g. Render zero-downtime deploy container overlap), wait 8s and reconnect
             const waitTime = err.message && (err.message.includes('409') || err.message.includes('Conflict')) ? 8000 : 5000;
             console.log(`[VS Protection] Reconnecting polling in ${waitTime / 1000}s...`);
             setTimeout(startBotEngine, waitTime);
@@ -3722,8 +3760,12 @@ async function startBotEngine() {
     }
 }
 
-// Background Watchdog: checks every 25s, auto-recovers if polling died
+// Background Watchdog: checks every 3 minutes for webhook health (or 25s for polling)
 setInterval(async () => {
+    if (USE_WEBHOOK) {
+        await ensureBotWebhook();
+        return;
+    }
     if (!isBotRunning && !isBotLaunching) {
         console.warn("[VS Protection Watchdog] Bot is inactive! Auto-recovering now...");
         await startBotEngine();
@@ -3733,7 +3775,6 @@ setInterval(async () => {
     if (isBotRunning) {
         try {
             await bot.telegram.getMe();
-            lastUpdateTimestamp = Date.now();
         } catch (e) {
             console.warn("[VS Protection Watchdog] getMe check failed:", e.message);
             isBotRunning = false;
@@ -3741,7 +3782,7 @@ setInterval(async () => {
             await startBotEngine();
         }
     }
-}, 25 * 1000);
+}, USE_WEBHOOK ? (3 * 60 * 1000) : (25 * 1000));
 
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`[VS Protection] Server listening on port ${PORT}`);
