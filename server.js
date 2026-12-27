@@ -269,6 +269,36 @@ app.get('/api/tg/captcha-challenges', (req, res) => {
     });
 });
 
+async function unrestrictVerifiedMember(chatId, userId) {
+    try {
+        await bot.telegram.restrictChatMember(chatId, userId, {
+            use_independent_chat_permissions: true,
+            permissions: {
+                can_send_messages: true,
+                can_send_audios: true,
+                can_send_documents: true,
+                can_send_photos: true,
+                can_send_videos: true,
+                can_send_video_notes: true,
+                can_send_voice_notes: true,
+                can_send_polls: true,
+                can_send_other_messages: true,
+                can_add_web_page_previews: true,
+                can_invite_users: true
+            }
+        });
+    } catch (e) {
+        await bot.telegram.restrictChatMember(chatId, userId, {
+            permissions: {
+                can_send_messages: true,
+                can_send_media_messages: true,
+                can_send_other_messages: true,
+                can_add_web_page_previews: true
+            }
+        }).catch(() => {});
+    }
+}
+
 async function dispatchCaptchaChallenge(ctx, chatId, member, settings) {
     if (!member || member.is_bot) return;
 
@@ -280,12 +310,28 @@ async function dispatchCaptchaChallenge(ctx, chatId, member, settings) {
     }
 
     const captchaConfig = settings.captcha || {};
-    const timeoutSec = parseInt(captchaConfig.timeoutSeconds || 120, 10);
+    const timeoutSec = Math.max(60, parseInt(captchaConfig.timeoutSeconds || 60, 10));
     const maxAttempts = parseInt(captchaConfig.maxAttempts || 3, 10);
     const failAction = captchaConfig.failAction || 'kick';
 
-    // Restrict member from sending media, links, forwards, stickers until verified
+    // Restrict member from sending media, links, forwards, stickers until verified (allow text so they can type Captcha)
     try {
+        await bot.telegram.restrictChatMember(chatId, member.id, {
+            use_independent_chat_permissions: true,
+            permissions: {
+                can_send_messages: true,
+                can_send_audios: false,
+                can_send_documents: false,
+                can_send_photos: false,
+                can_send_videos: false,
+                can_send_video_notes: false,
+                can_send_voice_notes: false,
+                can_send_polls: false,
+                can_send_other_messages: false,
+                can_add_web_page_previews: false
+            }
+        });
+    } catch (rErr) {
         await bot.telegram.restrictChatMember(chatId, member.id, {
             permissions: {
                 can_send_messages: true,
@@ -293,8 +339,8 @@ async function dispatchCaptchaChallenge(ctx, chatId, member, settings) {
                 can_send_other_messages: false,
                 can_add_web_page_previews: false
             }
-        });
-    } catch (rErr) {}
+        }).catch(() => {});
+    }
 
     const challenge = getRandomCaptcha();
     const fullName = `${member.first_name || ''} ${member.last_name || ''}`.trim() || member.first_name || 'Member';
@@ -366,6 +412,21 @@ async function dispatchCaptchaChallenge(ctx, chatId, member, settings) {
     };
 
     pendingCaptchas.set(pendingKey, pendingData);
+    db.ref(`groups/${chatId}/pending_captchas/${member.id}`).set({
+        chatId: String(chatId),
+        userId: String(member.id),
+        fullName,
+        chatTitle,
+        code: challenge.code,
+        codeUpper: challenge.codeUpper,
+        filePath: challenge.filePath || '',
+        attempts: 1,
+        maxAttempts,
+        failAction,
+        captchaMsgId: sentPhoto ? sentPhoto.message_id : null,
+        timeoutSec,
+        createdAt: pendingData.createdAt
+    }).catch(() => {});
 }
 
 async function handleCaptchaResponse(ctx, pendingKey) {
@@ -375,15 +436,18 @@ async function handleCaptchaResponse(ctx, pendingKey) {
     // Immediately delete the user's message so the group stays clean and spam-free
     try { await ctx.deleteMessage(); } catch (e) {}
 
-    const text = (ctx.message?.text || "").trim();
+    const text = (ctx.message?.text || ctx.message?.caption || "").trim();
     if (!text) return;
 
-    // Check if the user typed the correct code (case-insensitive)
-    if (text.toUpperCase() === pending.codeUpper) {
+    // Normalize input (ignore spaces/symbols so "E 6 8 H P" or "e68hp" both match)
+    const normalizedInput = text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (normalizedInput && normalizedInput === pending.codeUpper) {
         // SUCCESS VERIFICATION
         clearTimeout(pending.timer);
         pendingCaptchas.delete(pendingKey);
+        userPmPendingMap.delete(String(pending.userId));
         userPmPendingMap.delete(pending.userId);
+        db.ref(`groups/${pending.chatId}/pending_captchas/${pending.userId}`).remove().catch(() => {});
 
         // Delete group captcha challenge message
         if (pending.captchaMsgId) {
@@ -394,18 +458,7 @@ async function handleCaptchaResponse(ctx, pendingKey) {
         }
 
         // Unrestrict user with full chatting permissions
-        try {
-            await bot.telegram.restrictChatMember(pending.chatId, pending.userId, {
-                permissions: {
-                    can_send_messages: true,
-                    can_send_media_messages: true,
-                    can_send_other_messages: true,
-                    can_add_web_page_previews: true,
-                    can_send_polls: true,
-                    can_invite_users: true
-                }
-            });
-        } catch (uErr) {}
+        await unrestrictVerifiedMember(pending.chatId, pending.userId);
 
         // Send temporary success announcement
         const settings = await getChatSettings(pending.chatId);
@@ -439,7 +492,9 @@ async function handleCaptchaResponse(ctx, pendingKey) {
         // EXCEEDED MAXIMUM ATTEMPTS -> FAIL ACTION
         clearTimeout(pending.timer);
         pendingCaptchas.delete(pendingKey);
+        userPmPendingMap.delete(String(pending.userId));
         userPmPendingMap.delete(pending.userId);
+        db.ref(`groups/${pending.chatId}/pending_captchas/${pending.userId}`).remove().catch(() => {});
 
         try {
             if (pending.failAction === 'mute') {
@@ -510,7 +565,9 @@ async function handleCaptchaTimeout(pendingKey) {
     if (!pending) return;
 
     pendingCaptchas.delete(pendingKey);
+    userPmPendingMap.delete(String(pending.userId));
     userPmPendingMap.delete(pending.userId);
+    db.ref(`groups/${pending.chatId}/pending_captchas/${pending.userId}`).remove().catch(() => {});
 
     if (pending.captchaMsgId) {
         try { await bot.telegram.deleteMessage(pending.chatId, pending.captchaMsgId); } catch (e) {}
@@ -1314,7 +1371,7 @@ bot.on('message', async (ctx, next) => {
                     `👥 Group: *${pending.chatTitle}*\n\n` +
                     `গ্রুপে যুক্ত হতে উপরের ছবিতে থাকা সঠিক কোডটি এই চ্যাটে লিখে সেন্ড করুন।\n` +
                     `✍️ Please reply with the code shown in the image above.\n` +
-                    `⏱️ Time Limit: 2 minutes\n` +
+                    `⏱️ সময়: ${Math.ceil((pending.timeoutSec || 60) / 60)} মিনিট (${pending.timeoutSec || 60} সেকেন্ড)\n` +
                     `⚠️ Attempt: ${pending.attempts} / ${pending.maxAttempts}`;
 
                 try {
@@ -1341,25 +1398,15 @@ bot.on('message', async (ctx, next) => {
                 const pendingKey = userPmPendingMap.get(senderId);
                 const pending = pendingCaptchas.get(pendingKey);
                 if (pending) {
-                    const inputCode = (text || "").trim();
-                    if (inputCode.toUpperCase() === pending.codeUpper) {
+                    const inputCode = (text || "").replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+                    if (inputCode && inputCode === pending.codeUpper) {
                         // SUCCESS IN PM!
                         clearTimeout(pending.timer);
                         pendingCaptchas.delete(pendingKey);
                         userPmPendingMap.delete(senderId);
+                        db.ref(`groups/${pending.chatId}/pending_captchas/${pending.userId}`).remove().catch(() => {});
 
-                        try {
-                            await bot.telegram.restrictChatMember(pending.chatId, pending.userId, {
-                                permissions: {
-                                    can_send_messages: true,
-                                    can_send_media_messages: true,
-                                    can_send_other_messages: true,
-                                    can_add_web_page_previews: true,
-                                    can_send_polls: true,
-                                    can_invite_users: true
-                                }
-                            });
-                        } catch (e) {}
+                        await unrestrictVerifiedMember(pending.chatId, pending.userId);
 
                         if (pending.captchaMsgId) {
                             try { await bot.telegram.deleteMessage(pending.chatId, pending.captchaMsgId); } catch (e) {}
@@ -1547,8 +1594,41 @@ bot.on('message', async (ctx, next) => {
         const text = ctx.message.text || ctx.message.caption || "";
 
         // 3.0.1 CAPTCHA VERIFICATION INTERCEPTOR (Priority: High)
-        // If the sender is currently pending Captcha verification in this group:
+        // Skip service messages (join/leave) so they don't get deleted by captcha interceptor
+        if (ctx.message?.new_chat_members || ctx.message?.left_chat_member) {
+            return next();
+        }
+        // If the sender is currently pending Captcha verification in this group (check memory, then Firebase fallback):
         const pendingKey = `${chatId}_${ctx.from?.id}`;
+        if (!pendingCaptchas.has(pendingKey) && ctx.from?.id) {
+            try {
+                const fbSnap = await db.ref(`groups/${chatId}/pending_captchas/${ctx.from.id}`).once('value');
+                const fbVal = fbSnap.val();
+                if (fbVal && fbVal.codeUpper && (Date.now() - (fbVal.createdAt || 0) < (fbVal.timeoutSec || 60) * 1000)) {
+                    const remMs = Math.max(5000, ((fbVal.createdAt || Date.now()) + (fbVal.timeoutSec || 60) * 1000) - Date.now());
+                    pendingCaptchas.set(pendingKey, {
+                        chatId: chatId,
+                        userId: ctx.from.id,
+                        member: ctx.from,
+                        fullName: fbVal.fullName || ctx.from.first_name || 'Member',
+                        userMention: `[${fbVal.fullName || ctx.from.first_name || 'Member'}](tg://user?id=${ctx.from.id})`,
+                        chatTitle: fbVal.chatTitle || ctx.chat?.title || 'Community',
+                        code: fbVal.code,
+                        codeUpper: fbVal.codeUpper,
+                        filePath: fbVal.filePath || '',
+                        attempts: fbVal.attempts || 1,
+                        maxAttempts: fbVal.maxAttempts || 3,
+                        failAction: fbVal.failAction || 'kick',
+                        captchaMsgId: fbVal.captchaMsgId || null,
+                        timeoutSec: fbVal.timeoutSec || 60,
+                        createdAt: fbVal.createdAt || Date.now(),
+                        timer: setTimeout(() => handleCaptchaTimeout(pendingKey), remMs)
+                    });
+                } else if (fbVal) {
+                    db.ref(`groups/${chatId}/pending_captchas/${ctx.from.id}`).remove().catch(() => {});
+                }
+            } catch (e) {}
+        }
         if (pendingCaptchas.has(pendingKey)) {
             return handleCaptchaResponse(ctx, pendingKey);
         }
@@ -1924,7 +2004,7 @@ bot.on('message', async (ctx, next) => {
             if (cmd === '/captcha' && isAdmin) {
                 const subCmd = (parts[1] || '').toLowerCase();
                 const settings = await getChatSettings(chatId);
-                if (!settings.captcha) settings.captcha = { enabled: false, timeoutSeconds: 120, maxAttempts: 3, failAction: 'kick' };
+                if (!settings.captcha) settings.captcha = { enabled: false, timeoutSeconds: 60, maxAttempts: 3, failAction: 'kick' };
 
                 if (subCmd === 'on' || subCmd === 'enable') {
                     settings.captcha.enabled = true;
@@ -1958,7 +2038,7 @@ bot.on('message', async (ctx, next) => {
                 return ctx.replyWithMarkdown(
                     `🛡️ *[ANTI-BOT CAPTCHA SYSTEM]*\n\n` +
                     `• Status: ${status}\n` +
-                    `• Timeout: *${settings.captcha.timeoutSeconds || 120}s*\n` +
+                    `• Timeout: *${settings.captcha.timeoutSeconds || 60}s*\n` +
                     `• Max Attempts: *${settings.captcha.maxAttempts || 3}*\n` +
                     `• Action on Failure: *${(settings.captcha.failAction || 'kick').toUpperCase()}*\n\n` +
                     `*Commands:*\n` +
